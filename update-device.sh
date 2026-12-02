@@ -3,6 +3,7 @@
 #
 #   ./update-device.sh            # show what would happen
 #   ./update-device.sh --apply    # do it
+#   ./update-device.sh --apply --no-reset   # copy and check, restart later yourself
 #
 # If the board already runs firmware with the watchdog, it is put into
 # maintenance mode first (watchdog not started), because a soft reset by plain
@@ -14,7 +15,14 @@ set -euo pipefail
 
 PORT=${PORT:-/dev/ttyACM0}
 FILES=(enviro/schedule.py enviro/watchdog.py enviro/constants.py enviro/destinations/http.py enviro/__init__.py main.py)
-APPLY=no; [ "${1:-}" = "--apply" ] && APPLY=yes
+APPLY=no; RESET=yes
+for arg in "$@"; do
+  case $arg in
+    --apply) APPLY=yes ;;
+    --no-reset) RESET=no ;;
+    *) echo "unknown option $arg" >&2; exit 2 ;;
+  esac
+done
 cd "$(dirname "$0")"
 MP=(uvx mpremote connect "$PORT")
 
@@ -69,5 +77,9 @@ else
   rm -f "$check"; echo "  would check each file's SHA-256 on the board"
 fi
 
-run "${MP[@]}" resume reset
+if [ $RESET = yes ]; then
+  run "${MP[@]}" resume reset
+else
+  echo "not restarting (--no-reset): the board is idle until you run: ${MP[*]} resume reset"
+fi
 echo "done"
