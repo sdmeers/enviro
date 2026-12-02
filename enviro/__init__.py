@@ -99,8 +99,14 @@ import phew
 from pcf85063a import PCF85063A
 import enviro.config_defaults as config_defaults
 import enviro.helpers as helpers
+import enviro.schedule as schedule
+import enviro.watchdog as watchdog
 
 config_defaults.add_missing_config_settings()
+
+# keep a little more log history than phew's default (11kB, cut to 8kB); each
+# cached reading also needs a 4kB block, so don't make this much bigger
+logging.set_truncate_thresholds(24 * 1024, 16 * 1024)
 
 # read the state of vbus to know if we were woken up by USB
 vbus_present = Pin("WL_GPIO2", Pin.IN).value()
@@ -197,9 +203,15 @@ def reconnect_wifi(ssid, password, country, hostname=None):
 
     wlan = network.WLAN(network.STA_IF)
 
-    def dump_status():
+    last_logged_status = [None]
+
+    def dump_status(only_changes=False):
+      # polling loops call this every 0.5s; logging each poll used to fill the
+      # whole log file with one failed connection, so only log changes there
       status = wlan.status()
-      logging.info(f"> active: {1 if wlan.active() else 0}, status: {status} ({status_names[status]})")
+      if not only_changes or status != last_logged_status[0]:
+        logging.info(f"> active: {1 if wlan.active() else 0}, status: {status} ({status_names.get(status, status)})")
+        last_logged_status[0] = status
       return status
 
     def wait_status(expected_status, *, timeout=10, tick_sleep=0.5):
@@ -207,7 +219,7 @@ def reconnect_wifi(ssid, password, country, hostname=None):
       while time.ticks_diff(deadline, time.ticks_ms()) > 0:
         time.sleep(tick_sleep)
         try:
-          status = dump_status()
+          status = dump_status(only_changes=True)
           if status == expected_status:
             return True
           if status < 0:
@@ -318,6 +330,7 @@ def connect_to_wifi():
   retry_delay = 5  # Increased from 2 to 5 seconds
   
   for attempt in range(max_retries):
+    watchdog.kick(DEADLINE_WIFI_ATTEMPT_S)
     try:
       if attempt > 0:
         logging.info(f"> retry attempt {attempt + 1}/{max_retries}")
@@ -421,6 +434,7 @@ def sync_clock_from_ntp():
     return False
   
   try:
+    watchdog.kick(DEADLINE_NTP_S)
     # Increase timeout for NTP fetch
     timestamp = ntp.fetch()
     if not timestamp:
@@ -432,6 +446,7 @@ def sync_clock_from_ntp():
     rtc.datetime(timestamp) # set the time on the rtc chip
     i2c.writeto_mem(0x51, 0x00, b'\x00') # ensure rtc is running
     rtc.enable_timer_interrupt(False)
+    watchdog.mark_running(i2c) # the rtc reset above may have cleared the boot marker
 
     # read back the RTC time to confirm it was updated successfully
     dt = rtc.datetime()
@@ -561,15 +576,29 @@ def cache_upload(readings):
 
   uploads_filename = f"uploads/{helpers.datetime_file_string()}.json"
   helpers.mkdir_safe("uploads")
-  with open(uploads_filename, "w") as upload_file:
+  # write to a temporary name then rename, so a reset part way through the
+  # write can never leave a truncated .json file in the upload queue
+  temp_filename = uploads_filename + ".tmp"
+  with open(temp_filename, "w") as upload_file:
     upload_file.write(ujson.dumps(payload))
+  os.rename(temp_filename, uploads_filename)
 
 # return the number of cached results waiting to be uploaded
 def cached_upload_count():
   try:
-    return len(os.listdir("uploads"))
+    return len([name for name in os.listdir("uploads") if name.endswith(".json")])
   except OSError:
     return 0
+
+# move a cache file that can't be read out of the upload queue (kept, never
+# deleted, in uploads_bad/) so it can't block the readings behind it
+def set_aside_upload(name, why):
+  try:
+    os.mkdir("uploads_bad")
+  except OSError:
+    pass # already exists
+  os.rename(f"uploads/{name}", f"uploads_bad/{name}")
+  logging.error(f"  ! moved '{name}' to uploads_bad/ ({why})")
 
 # returns True if we have more cached uploads than our config allows
 def is_upload_needed():
@@ -594,50 +623,65 @@ def upload_readings():
     destination_module = sys.modules[f"enviro.destinations.{destination}"]
     destination_module.log_destination()
 
-    for cache_file in os.ilistdir("uploads"):
+    # take the list up front (oldest first) rather than changing the
+    # directory while iterating over it
+    for name in sorted(os.listdir("uploads")):
+      watchdog.kick(DEADLINE_UPLOAD_FILE_S)
+      if name.endswith(".tmp"):
+        # left behind by a reset during cache_upload(); its reading is incomplete
+        set_aside_upload(name, "incomplete write")
+        continue
+      if not name.endswith(".json"):
+        continue
       try:
-        with open(f"uploads/{cache_file[0]}", "r") as upload_file:
-          payload = ujson.load(upload_file)
-          # inject the signal strength if we have it
-          if last_signal_strength is not None:
-              payload["signal_strength"] = last_signal_strength
-          
-          status = destination_module.upload_reading(payload)
-          if status == UPLOAD_SUCCESS:
-            os.remove(f"uploads/{cache_file[0]}")
-            logging.info(f"  - uploaded {cache_file[0]}")
-          elif status == UPLOAD_RATE_LIMITED:
-            # write out that we want to attempt a reupload
-            with open("reattempt_upload.txt", "w") as attemptfile:
-              attemptfile.write("")
+        try:
+          with open(f"uploads/{name}", "r") as upload_file:
+            payload = ujson.load(upload_file)
+        except ValueError as e:
+          # empty or corrupt file: don't let it block every reading behind it
+          set_aside_upload(name, f"unreadable: {e}")
+          continue
 
-            logging.info(f"  - cannot upload '{cache_file[0]}' - rate limited")
-            sleep(1)
-          elif status == UPLOAD_LOST_SYNC:
-            # remove the sync time file to trigger a resync on next boot
-            if helpers.file_exists("sync_time.txt"):
-              os.remove("sync_time.txt")
-             
-            # write out that we want to attempt a reupload
-            with open("reattempt_upload.txt", "w") as attemptfile:
-              attemptfile.write("")
+        # inject the signal strength if we have it
+        if last_signal_strength is not None:
+            payload["signal_strength"] = last_signal_strength
+        
+        status = destination_module.upload_reading(payload)
+        if status == UPLOAD_SUCCESS:
+          os.remove(f"uploads/{name}")
+          logging.info(f"  - uploaded {name}")
+        elif status == UPLOAD_RATE_LIMITED:
+          # write out that we want to attempt a reupload
+          with open("reattempt_upload.txt", "w") as attemptfile:
+            attemptfile.write("")
 
-            logging.info(f"  - cannot upload '{cache_file[0]}' - rtc has become out of sync")
-            sleep(1)
-          elif status == UPLOAD_SKIP_FILE:
-            logging.error(f"  ! cannot upload '{cache_file[0]}' to {destination}. Skipping file")
-            warn_led(WARN_LED_BLINK)
-            continue
-          else:
-            logging.error(f"  ! failed to upload '{cache_file[0]}' to {destination}")
-            return False
+          logging.info(f"  - cannot upload '{name}' - rate limited")
+          sleep(1)
+        elif status == UPLOAD_LOST_SYNC:
+          # remove the sync time file to trigger a resync on next boot
+          if helpers.file_exists("sync_time.txt"):
+            os.remove("sync_time.txt")
+           
+          # write out that we want to attempt a reupload
+          with open("reattempt_upload.txt", "w") as attemptfile:
+            attemptfile.write("")
+
+          logging.info(f"  - cannot upload '{name}' - rtc has become out of sync")
+          sleep(1)
+        elif status == UPLOAD_SKIP_FILE:
+          logging.error(f"  ! cannot upload '{name}' to {destination}. Skipping file")
+          warn_led(WARN_LED_BLINK)
+          continue
+        else:
+          logging.error(f"  ! failed to upload '{name}' to {destination}")
+          return False
 
       except OSError:
-        logging.error(f"  ! failed to open '{cache_file[0]}'")
+        logging.error(f"  ! failed to open '{name}'")
         return False
 
       except KeyError:
-        logging.error(f"  ! skipping '{cache_file[0]}' as it is missing data. It was likely created by an older version of the enviro firmware")
+        logging.error(f"  ! skipping '{name}' as it is missing data. It was likely created by an older version of the enviro firmware")
         
   except ImportError:
     logging.error(f"! cannot find destination {destination}")
@@ -660,6 +704,12 @@ def upload_readings():
         logging.error(f"! Error disconnecting WiFi: {e}")
 
   return True
+
+# start the deadline watchdog and log why this boot happened
+def start_watchdog():
+  reason = watchdog.boot_reason(i2c)
+  watchdog.start(DEADLINE_BOOT_S)
+  logging.info(f"> boot reason: {reason}; watchdog started")
 
 def startup():
   import sys
@@ -708,6 +758,24 @@ def startup():
     if reason == WAKE_REASON_RTC_ALARM:
       sleep()
 
+# set the rtc alarm for the next wake-up and return its (hour, minute)
+def set_next_alarm(time_override=None):
+  # compute and set the alarm straight after reading the clock (nothing slow,
+  # such as writing the log, in between) and then check it hasn't already
+  # passed: the alarm matches hour:minute only, so a passed alarm would
+  # otherwise fire at the same time tomorrow
+  max_ahead_s = ((time_override if time_override is not None else config.reading_frequency) + 1) * 60
+  for attempt in range(3):
+    dt = rtc.datetime()
+    hour, minute = schedule.next_alarm(dt[3], dt[4], dt[5], config.reading_frequency, time_override)
+    rtc.set_alarm(0, minute, hour)
+    rtc.enable_alarm_interrupt(True)
+    dt = rtc.datetime()
+    if not schedule.alarm_missed(dt[3], dt[4], dt[5], hour, minute, max_ahead_s):
+      return hour, minute
+    logging.warn(f"  ! alarm {hour:02}:{minute:02} had already passed when set, recalculating")
+  return hour, minute
+
 def sleep(time_override=None):
   if time_override is not None:
     logging.info(f"> going to sleep for {time_override} minute(s)")
@@ -720,32 +788,9 @@ def sleep(time_override=None):
   rtc.clear_alarm_flag()
 
   # set alarm to wake us up for next reading
-  dt = rtc.datetime()
-  hour, minute, second = dt[3:6]
-
-  # calculate how many minutes into the day we are
-  if time_override is not None:
-    minute += time_override
-  else:
-    # if the time is very close to the end of the minute, advance to the next minute
-    # this aims to fix the edge case where the board goes to sleep right as the RTC triggers, thus never waking up
-    if second > 55:
-      minute += 1
-    minute = math.floor(minute / config.reading_frequency) * config.reading_frequency
-    minute += config.reading_frequency
-
-  while minute >= 60:      
-    minute -= 60
-    hour += 1
-  if hour >= 24:
-    hour -= 24
+  hour, minute = set_next_alarm(time_override)
   ampm = "am" if hour < 12 else "pm"
-
   logging.info(f"  - setting alarm to wake at {hour:02}:{minute:02}{ampm}")
-
-  # sleep until next scheduled reading
-  rtc.set_alarm(0, minute, hour)
-  rtc.enable_alarm_interrupt(True)
 
   # disable the vsys hold, causing us to turn off
   logging.info("  - shutting down")
@@ -760,9 +805,16 @@ def sleep(time_override=None):
   if phew.remote_mount:
     sys.exit()
 
-  # we'll wait here until the rtc timer triggers and then reset the board
-  logging.debug("  - on usb power (so can't shutdown). Halt and wait for alarm or user reset instead")
+  # we'll wait here until the rtc timer triggers and then reset the board.
+  # if the alarm hasn't fired ALARM_GRACE_S after it was due, reset anyway
+  # rather than wait (possibly) until the same time tomorrow
+  dt = rtc.datetime()
+  wait_s = schedule.seconds_until(dt[3], dt[4], dt[5], hour, minute)
+  max_wait_ms = (wait_s + ALARM_GRACE_S) * 1000
+  watchdog.kick(wait_s + DEADLINE_SLEEP_MARGIN_S)
+  logging.debug(f"  - on usb power (so can't shutdown). Halt and wait for alarm (due in {wait_s}s) or user reset instead")
   board = get_board()
+  wait_start = time.ticks_ms()
   while not rtc.read_alarm_flag():
     if hasattr(board, "check_trigger"):
       board.check_trigger()
@@ -772,7 +824,12 @@ def sleep(time_override=None):
     if button_pin.value(): # allow button to force reset
       break
 
+    if time.ticks_diff(time.ticks_ms(), wait_start) > max_wait_ms:
+      logging.error(f"! alarm for {hour:02}:{minute:02} did not fire within {ALARM_GRACE_S}s of being due, resetting")
+      break
+
   logging.debug("  - reset")
 
   # reset the board
+  watchdog.mark_clean_reset(i2c)
   machine.reset()
