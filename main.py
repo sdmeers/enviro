@@ -27,12 +27,37 @@
 from time import sleep
 sleep(0.5)
 
+# maintenance mode (one-shot): if maintenance.txt exists the station doesn't
+# run and the watchdog isn't started, so the board can be worked on over USB.
+# the file is deleted straight away, so the next reset returns to normal.
+#   mpremote resume fs touch :maintenance.txt + resume reset
+#   ... then use mpremote as usual, and "mpremote reset" when finished
+# if nobody interrupts it, the board resets itself after two hours.
+import os
+try:
+  os.stat("maintenance.txt")
+  maintenance_mode = True
+except OSError:
+  maintenance_mode = False
+
+if maintenance_mode:
+  os.remove("maintenance.txt")
+  from phew import logging
+  logging.info("> maintenance mode: station paused, watchdog not started (ctrl-c for the REPL)")
+  import machine
+  for _ in range(2 * 60 * 60):
+    sleep(1)
+  logging.info("> maintenance mode timed out, resetting")
+  machine.reset()
+
 # import enviro firmware, this will trigger provisioning if needed
 import enviro
-import os
 
 
 try:
+  # start the watchdog (resets the board if any step overruns its deadline)
+  enviro.start_watchdog()
+
   # initialise enviro
   enviro.startup()
 
@@ -67,6 +92,7 @@ try:
 
   # TODO should the board auto take a reading when the timer has been set, or wait for the time?
   # take a reading from the onboard sensors
+  enviro.watchdog.kick(enviro.DEADLINE_BOOT_S)
   enviro.logging.debug(f"> taking new reading")
   reading = enviro.get_sensor_readings()
 

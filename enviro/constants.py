@@ -43,6 +43,20 @@ UPLOAD_RATE_LIMITED = 2
 UPLOAD_LOST_SYNC = 3
 UPLOAD_SKIP_FILE = 4
 
+# a POST that gets no response within this many seconds is abandoned
+# (urequests has no timeout by default, so a stalled connection hung forever)
+UPLOAD_TIMEOUT_S = 20
+
+# watchdog deadlines (seconds) for each long-running step; see watchdog.py
+DEADLINE_BOOT_S = 300           # boot, startup and taking a reading
+DEADLINE_WIFI_ATTEMPT_S = 120   # one connection attempt (~50s worst case)
+DEADLINE_NTP_S = 120            # clock sync, including its wifi connection
+DEADLINE_UPLOAD_FILE_S = UPLOAD_TIMEOUT_S + 60  # one cached file
+# on usb power, reset anyway if the rtc alarm hasn't fired this long after it
+# was due (guards against an alarm that is missed and would fire 24h later)
+ALARM_GRACE_S = 90
+DEADLINE_SLEEP_MARGIN_S = ALARM_GRACE_S + 60
+
 # humidity
 WATER_VAPOR_SPECIFIC_GAS_CONSTANT = 461.5
 CRITICAL_WATER_TEMPERATURE = 647.096
